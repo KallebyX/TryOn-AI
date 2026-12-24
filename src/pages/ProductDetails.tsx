@@ -17,7 +17,7 @@ export default function ProductDetails() {
   const [tryOnActive, setTryOnActive] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [tryOnResult, setTryOnResult] = useState<any>(null);
-  const [userPhoto, setUserPhoto] = useState<string | null>(null);
+  const tryOnInFlight = useRef(false);
   const [activeView, setActiveView] = useState<'original' | 'profile' | 'frontal'>('original');
   const [zoomLevel, setZoomLevel] = useState(1);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -97,19 +97,40 @@ export default function ProductDetails() {
 
   const handleTryOnUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !product) return;
+    e.target.value = '';
+    if (!file || !product || tryOnInFlight.current) return;
 
+    setTryOnResult(null);
+    setActiveView('original');
+    setZoomLevel(1);
+    const allowedImageTypes = ['image/jpeg', 'image/png', 'image/webp'];
+    if (!allowedImageTypes.includes(file.type) || file.size <= 0 || file.size > 10 * 1024 * 1024) {
+      setTryOnActive(true);
+      setTryOnResult({ isValid: false, analysis: 'Escolha uma imagem JPEG, PNG ou WebP de até 10 MB.', confidence: 'low' });
+      return;
+    }
+    // Do not read or transfer the photo until the user explicitly confirms this upload.
+    if (!window.confirm('Esta foto será enviada ao Google Gemini para criar uma simulação. Envie somente uma imagem recortada dos seus pés, sem rosto ou outras pessoas. Deseja continuar?')) {
+      setTryOnActive(false);
+      return;
+    }
+    tryOnInFlight.current = true;
     setAnalyzing(true);
     setTryOnActive(true);
-    setTryOnResult(null);
-    
+
     try {
       const reader = new FileReader();
-      const base64Promise = new Promise<string>((resolve) => {
-        reader.onloadend = () => {
-          const base64 = (reader.result as string).split(',')[1];
-          setUserPhoto(reader.result as string);
-          resolve(base64);
+      const base64Promise = new Promise<string>((resolve, reject) => {
+        reader.onerror = () => reject(new Error('Image read failed'));
+        reader.onabort = () => reject(new Error('Image read canceled'));
+        reader.onload = () => {
+          const prefix = `data:${file.type};base64,`;
+          if (typeof reader.result !== 'string' || !reader.result.startsWith(prefix) ||
+              !reader.result.slice(prefix.length)) {
+            reject(new Error('Invalid image data'));
+            return;
+          }
+          resolve(reader.result.slice(prefix.length));
         };
         reader.readAsDataURL(file);
       });
@@ -120,10 +141,10 @@ export default function ProductDetails() {
       Estilo: "${product.style}"
       
       Instruções:
-      1. Verifique se a imagem mostra claramente os pés ou pernas do usuário no chão. Fotos de corpo inteiro são ideais.
+      1. Verifique se a imagem mostra claramente os pés ou pernas do usuário no chão. Use imagem recortada dos pés, sem rosto nem terceiros.
       2. Identifique a posição e o ângulo exato dos pés.
       3. Se for válido, descreva detalhadamente como o sapato "${product.name}" deve ser posicionado (ângulo, inclinação, perspectiva) para parecer que a pessoa está realmente calçando-o.
-      4. Se NÃO for válido (ex: foto apenas do rosto, pés cortados, ambiente muito escuro), explique o motivo e peça uma foto de corpo inteiro.
+      4. Se NÃO for válido (ex: foto apenas do rosto, pés cortados, ambiente muito escuro), explique o motivo e peça uma foto recortada dos pés.
       5. Retorne um JSON estrito:
       {
         "isValid": boolean,
@@ -156,58 +177,65 @@ export default function ProductDetails() {
 
       const result = JSON.parse(response.text || '{}');
       
-      if (result.isValid) {
-        const views: ('original' | 'profile' | 'frontal')[] = ['original', 'profile', 'frontal'];
-        const generatedViews: any = {};
-
-        // Generate views sequentially to avoid overwhelming the API
-        for (const view of views) {
-          try {
-            let viewPrompt = "";
-            if (view === 'original') {
-              viewPrompt = `MODIFIQUE esta imagem para que a pessoa apareça calçando o sapato "${product.name}" (${product.style}). 
-              O sapato deve estar perfeitamente alinhado com os pés da pessoa na posição original da foto. 
-              Mantenha o fundo e as roupas. Adicione sombras realistas.`;
-            } else if (view === 'profile') {
-              viewPrompt = `Gere uma nova imagem mostrando uma vista de PERFIL (lateral) da mesma pessoa da foto original calçando o sapato "${product.name}" (${product.style}). 
-              Mantenha as mesmas roupas e características físicas. O foco deve ser nos pés e no calçado.`;
-            } else {
-              viewPrompt = `Gere uma nova imagem mostrando uma vista FRONTAL (frente) da mesma pessoa da foto original calçando o sapato "${product.name}" (${product.style}). 
-              Mantenha as mesmas roupas e características físicas. O foco deve ser nos pés e no calçado.`;
-            }
-
-            const genResponse = await ai.models.generateContent({
-              model: 'gemini-2.5-flash-image',
-              contents: {
-                parts: [
-                  { inlineData: { data: base64Data, mimeType: file.type } },
-                  { text: viewPrompt }
-                ]
-              }
-            });
-
-            let simulatedUrl = null;
-            for (const part of genResponse.candidates?.[0]?.content?.parts || []) {
-              if (part.inlineData) {
-                simulatedUrl = `data:image/png;base64,${part.inlineData.data}`;
-                break;
-              }
-            }
-            generatedViews[view] = simulatedUrl || userPhoto;
-          } catch (genErr) {
-            console.error(`Error generating ${view} view:`, genErr);
-            generatedViews[view] = userPhoto;
-          }
-        }
-        result.views = generatedViews;
-      } else {
-        result.views = { original: userPhoto, profile: userPhoto, frontal: userPhoto };
+      if (result?.isValid !== true) {
+        setTryOnResult({
+          isValid: false,
+          analysis: typeof result?.analysis === 'string' ? result.analysis : 'Não foi possível validar a imagem.',
+          confidence: 'low',
+        });
+        return;
       }
 
-      // Increment try-on count in backend
+      const views: ('original' | 'profile' | 'frontal')[] = ['original', 'profile', 'frontal'];
+      const generatedViews: Partial<Record<(typeof views)[number], string>> = {};
+
+      // Generate views sequentially to avoid overwhelming the API
+      for (const view of views) {
+        let viewPrompt = "";
+        if (view === 'original') {
+          viewPrompt = `MODIFIQUE esta imagem para que a pessoa apareça calçando o sapato "${product.name}" (${product.style}). 
+          O sapato deve estar perfeitamente alinhado com os pés da pessoa na posição original da foto. 
+          Mantenha o recorte dos pés sem adicionar rosto ou corpo. Adicione sombras realistas.`;
+        } else if (view === 'profile') {
+          viewPrompt = `Gere uma nova imagem mostrando uma vista de PERFIL (lateral) da mesma pessoa da foto original calçando o sapato "${product.name}" (${product.style}). 
+          Mantenha o recorte dos pés e do calçado; não recrie rosto ou corpo.`;
+        } else {
+          viewPrompt = `Gere uma nova imagem mostrando uma vista FRONTAL (frente) da mesma pessoa da foto original calçando o sapato "${product.name}" (${product.style}). 
+          Mantenha o recorte dos pés e do calçado; não recrie rosto ou corpo.`;
+        }
+
+        const genResponse = await ai.models.generateContent({
+          model: 'gemini-2.5-flash-image',
+          contents: {
+            parts: [
+              { inlineData: { data: base64Data, mimeType: file.type } },
+              { text: viewPrompt }
+            ]
+          }
+        });
+
+        const generatedImage = genResponse.candidates?.[0]?.content?.parts?.find((part) =>
+          part.inlineData?.mimeType && allowedImageTypes.includes(part.inlineData.mimeType) &&
+          part.inlineData.data && part.inlineData.data !== base64Data && part.inlineData.data.length % 4 === 0 &&
+          /^[A-Za-z0-9+/]+={0,2}$/.test(part.inlineData.data)
+        )?.inlineData;
+        if (!generatedImage?.data || !generatedImage.mimeType) {
+          throw new Error('Generated view missing');
+        }
+        generatedViews[view] = `data:${generatedImage.mimeType};base64,${generatedImage.data}`;
+      }
+
+      // A complete result requires three generated views. Never display the source photo as an output.
+      if (!views.every((view) => generatedViews[view])) throw new Error('Incomplete generated views');
+      setTryOnResult({
+        isValid: true,
+        analysis: typeof result.analysis === 'string' ? result.analysis : '',
+        suggestion: typeof result.suggestion === 'string' ? result.suggestion : undefined,
+        views: generatedViews,
+      });
+      // Count completed results only; invalid/incomplete generations do not increment.
       fetch('/api/ai/try-on/increment', { method: 'POST' }).catch(console.error);
 
-      setTryOnResult(result);
       setActiveView('original');
     } catch (error: any) {
       console.error('Error during try-on:', error);
@@ -225,6 +253,7 @@ export default function ProductDetails() {
         });
       }
     } finally {
+      tryOnInFlight.current = false;
       setAnalyzing(false);
     }
   };
@@ -273,7 +302,7 @@ export default function ProductDetails() {
                   animate={{ opacity: 1, scale: 1 }}
                   className="h-full w-full flex flex-col"
                 >
-                  {tryOnResult.isValid ? (
+                  {tryOnResult.isValid === true ? (
                     <div className="h-full w-full flex flex-col">
                       <div className="relative flex-1 overflow-hidden rounded-2xl bg-white shadow-lg group">
                         <div 
@@ -282,7 +311,7 @@ export default function ProductDetails() {
                           onClick={() => setZoomLevel(prev => prev === 1 ? 2 : 1)}
                         >
                           <img 
-                            src={tryOnResult.views?.[activeView] || userPhoto || product.images[0]} 
+                            src={tryOnResult.views[activeView]} 
                             alt="Virtual Try-On" 
                             className="h-full w-full object-cover"
                             referrerPolicy="no-referrer"
@@ -349,7 +378,7 @@ export default function ProductDetails() {
                   ) : (
                     <div className="flex-1 flex flex-col items-center justify-center p-6 bg-white rounded-2xl shadow-lg">
                       <Camera className="h-12 w-12 text-red-500 mb-4" />
-                      <h3 className="text-lg font-bold text-gray-900 mb-2">Imagem não reconhecida</h3>
+                      <h3 className="text-lg font-bold text-gray-900 mb-2">Não foi possível concluir</h3>
                       <p className="text-sm text-gray-600 mb-6">{tryOnResult.analysis || 'Por favor, envie uma foto clara dos seus pés ou pernas para o provador virtual.'}</p>
                       
                       <div className="bg-blue-50 p-4 rounded-xl mb-6 text-left w-full border border-blue-100">
@@ -433,10 +462,10 @@ export default function ProductDetails() {
                 Provador Virtual Inteligente
               </h3>
               <p className="text-sm text-indigo-700 mb-4">
-                Nossa IA vai analisar seu look e simular o sapato nos seus pés com precisão.
+                A IA cria uma visualização aproximada do sapato. Não comprova o tamanho ou caimento.
               </p>
               <ul className="text-xs text-indigo-800 space-y-2 list-disc ml-5 mb-6">
-                <li>Use uma foto de <strong>corpo inteiro</strong> ou que mostre bem seus <strong>pés no chão</strong>.</li>
+                <li>Use uma foto recortada dos <strong>pés no chão</strong>, sem rosto ou terceiros.</li>
                 <li>Certifique-se de que o ambiente esteja <strong>bem iluminado</strong>.</li>
                 <li>Fique em uma posição natural para um melhor alinhamento.</li>
               </ul>
@@ -451,7 +480,7 @@ export default function ProductDetails() {
                 type="file" 
                 ref={fileInputRef} 
                 onChange={handleTryOnUpload} 
-                accept="image/*" 
+                accept="image/jpeg,image/png,image/webp" 
                 className="hidden" 
               />
             </div>
@@ -460,7 +489,7 @@ export default function ProductDetails() {
           <div className="mt-10 border-t border-gray-200 pt-8">
             <h3 className="text-sm font-medium text-gray-900">Descrição</h3>
             <div className="mt-4 prose prose-sm text-gray-500">
-              <p>Experimente a combinação perfeita de estilo e conforto com o {product.name}. Use nosso Provador Virtual com IA para ver exatamente como eles ficam nos seus pés antes de comprar.</p>
+              <p>Experimente a combinação perfeita de estilo e conforto com o {product.name}. Use nosso Provador Virtual com IA para visualizar uma simulação antes de comprar.</p>
               <ul className="mt-4 list-disc pl-4">
                 <li>Estilo: {product.style}</li>
                 <li>Cores Disponíveis: {product.colors.join(', ')}</li>
